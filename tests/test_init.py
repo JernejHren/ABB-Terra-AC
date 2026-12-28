@@ -146,36 +146,109 @@ async def test_config_entry_diagnostics_redact_sensitive_data(
     assert result["coordinator"]["serial_number_cached"] is True
 
 
-async def test_creates_and_clears_repair_issue_for_invalid_fallback_limit(
-    hass: HomeAssistant,
-) -> None:
-    """Failed firmware auto-recovery should create a repair issue that clears later."""
-    invalid_registers = make_holding_registers_37(user_max_amps=16, fallback_limit=32)
-    valid_registers = make_holding_registers_37(user_max_amps=16, fallback_limit=10)
+async def _async_poll(coordinator) -> None:
+    coordinator.async_set_updated_data(await coordinator._async_update_data())
 
-    unit = create_mock_modbus_unit(
-        connect=True, read_error=False, registers=invalid_registers
-    )
-    unit.read_holding_registers.side_effect = [
-        list(invalid_registers),
-        list(invalid_registers),
-        list(valid_registers),
-    ]
-    unit.write_register.side_effect = ModbusExceptionError(4)
+
+@pytest.mark.parametrize("write_error", [None, ModbusExceptionError(4)])
+async def test_creates_and_clears_repair_issue_when_restore_fails(
+    hass: HomeAssistant, write_error: Exception | None
+) -> None:
+    """Three writes that do not take effect raise a repair issue, then stop."""
+    invalid = make_holding_registers_37(user_max_amps=16, fallback_limit=255)
+    valid = make_holding_registers_37(user_max_amps=16, fallback_limit=10)
+    unit = create_mock_modbus_unit(registers=invalid)
+    unit.write_register.side_effect = write_error
 
     entry = await _async_setup(hass, unit)
-
+    coordinator = entry.runtime_data.coordinator
     issue_reg = ir.async_get(hass)
     issue_id = f"invalid_fallback_limit_{entry.entry_id}"
+
+    while unit.write_register.await_count < 3:
+        await _async_poll(coordinator)
+    assert issue_reg.async_get_issue(DOMAIN, issue_id) is None
+
+    for _ in range(3):
+        await _async_poll(coordinator)
+    assert unit.write_register.await_count == 3
+    assert coordinator.data["fallback_limit"] == 255
     issue = issue_reg.async_get_issue(DOMAIN, issue_id)
     assert issue is not None
     assert issue.translation_key == "firmware_limit_restore_failed"
 
-    coordinator = entry.runtime_data.coordinator
-    updated_data = await coordinator._async_update_data()
-    coordinator.async_set_updated_data(updated_data)
-
+    unit.read_holding_registers.return_value = valid
+    await _async_poll(coordinator)
     assert issue_reg.async_get_issue(DOMAIN, issue_id) is None
+
+
+async def test_restore_is_confirmed_by_the_next_poll(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The charger's values are shown as read until a poll confirms the restore."""
+
+    def regs(current: float, fallback: int) -> list[int]:
+        return make_holding_registers_37(
+            user_max_amps=20,
+            charging_current_modbus_amps=current,
+            fallback_limit=fallback,
+        )
+
+    unit = create_mock_modbus_unit(registers=regs(10, 8))
+    entry = await _async_setup(hass, unit)
+    coordinator = entry.runtime_data.coordinator
+    caplog.set_level(logging.INFO, logger="custom_components.abb_terra_ac")
+
+    unit.read_holding_registers.return_value = regs(32, 255)
+    await _async_poll(coordinator)
+    assert coordinator.data["charging_current_limit_modbus"] == 32
+    assert coordinator.data["fallback_limit"] == 255
+    unit.write_register.assert_awaited_once_with(16649, 8)
+    unit.write_registers.assert_awaited_once_with(16640, [0, 10000])
+    assert "valid again" not in caplog.text
+
+    unit.read_holding_registers.return_value = regs(10, 8)
+    await _async_poll(coordinator)
+    assert "The fallback limit is valid again: 8A" in caplog.text
+    assert "The charging current limit is valid again: 10A" in caplog.text
+
+    # The next reset starts a fresh set of attempts.
+    unit.read_holding_registers.return_value = regs(32, 255)
+    await _async_poll(coordinator)
+    assert unit.write_register.await_count == 2
+
+
+async def test_last_valid_limits_survive_a_restart(
+    hass: HomeAssistant, hass_storage: dict
+) -> None:
+    """A reset seen right after a restart restores the stored limits, not the maximum."""
+
+    def regs(current: float, fallback: int) -> list[int]:
+        return make_holding_registers_37(
+            user_max_amps=20,
+            charging_current_modbus_amps=current,
+            fallback_limit=fallback,
+        )
+
+    unit = create_mock_modbus_unit(registers=regs(10, 8))
+    entry = await _async_setup(hass, unit)
+    key = f"{DOMAIN}.{entry.entry_id}.limits"
+    assert hass_storage[key]["data"] == {"fallback_limit": 8, "current_limit": 10}
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+    unit = create_mock_modbus_unit(registers=regs(32, 255))
+    with patch(_INIT_UNIT, return_value=unit):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    unit.write_register.assert_any_await(16649, 8)
+    unit.write_registers.assert_any_await(16640, [0, 10000])
+    # The invalid values are never stored.
+    assert hass_storage[key]["data"] == {"fallback_limit": 8, "current_limit": 10}
+
+    assert await hass.config_entries.async_remove(entry.entry_id)
+    await hass.async_block_till_done()
+    assert key not in hass_storage
 
 
 async def test_migrate_v1_to_current_adds_defaults(hass: HomeAssistant) -> None:
