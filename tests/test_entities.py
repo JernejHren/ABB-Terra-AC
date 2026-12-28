@@ -479,7 +479,8 @@ async def test_coordinator_restores_invalid_fallback_limit(hass: HomeAssistant) 
         for c in unit.write_register.await_args_list
     }
     assert (16649, 10) in writes
-    assert coordinator.data["fallback_limit"] == 10
+    # Still the charger's value until a later poll confirms the restore.
+    assert coordinator.data["fallback_limit"] == 32
 
 
 async def test_coordinator_restores_invalid_current_limit(hass: HomeAssistant) -> None:

@@ -1,6 +1,7 @@
 """ABB Terra AC charger integration."""
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 import logging
 from datetime import timedelta
@@ -41,6 +42,9 @@ _LOGGER = logging.getLogger(__name__)
 # The idle charger resets its network stack every 12-14 min; in the real log
 # (16.10.2026) recovery took 33-51 s after the last good poll.
 TOLERATED_FAILURE_SECONDS = 90.0
+
+# Writes used to restore an invalid limit before giving up (one per poll).
+MAX_RESTORE_ATTEMPTS = 3
 
 _ISSUE_ID_INVALID_FALLBACK_LIMIT = "invalid_fallback_limit"
 _ISSUE_ID_INVALID_CURRENT_LIMIT = "invalid_current_limit"
@@ -151,13 +155,12 @@ class AbbTerraAcDataUpdateCoordinator(DataUpdateCoordinator[AbbTerraAcData]):
         self._last_success: float | None = None
         self._last_logged_raw: tuple[int, ...] | None = None
 
-        # Firmware bug auto-fix: fallback limit
+        # Firmware bug auto-fix: limits the charger resets after a reboot.
+        # A restore counts as done only once a later poll reads a valid value.
         self._last_valid_fallback_limit: int | None = None
-        self._fallback_fix_attempted = False
-
-        # Firmware bug auto-fix: charging current limit
+        self._fallback_restore_attempts = 0
         self._last_valid_current_limit: int | None = None
-        self._current_limit_fix_attempted = False
+        self._current_limit_restore_attempts = 0
 
         super().__init__(
             hass,
@@ -311,79 +314,112 @@ class AbbTerraAcDataUpdateCoordinator(DataUpdateCoordinator[AbbTerraAcData]):
         )
 
     async def _async_restore_invalid_limits(self, data: AbbTerraAcData) -> None:
-        """Work around the firmware resetting limits to invalid values after a reboot."""
+        """Work around the firmware resetting limits to invalid values after a reboot.
+
+        ``data`` is never changed: entities keep showing what the charger
+        reports until a later poll confirms that the restore was accepted.
+        """
         user_max = int(data["user_settable_max_current"])
 
-        # --- Firmware bug fix: Fallback Limit ---
-        # Known firmware bug: fallback limit resets to an invalid value (the documented
-        # default is 0xFF) after unexpected reboot.
-        # Restore to last known valid value, or user_settable_max_current as fallback.
+        # Fallback limit resets to 0xFF (the documented default).
         fallback_limit = data["fallback_limit"]
-
         if fallback_limit <= user_max or fallback_limit == 0:
+            self._async_limit_is_valid(
+                _ISSUE_ID_INVALID_FALLBACK_LIMIT,
+                "fallback limit",
+                fallback_limit,
+                self._fallback_restore_attempts,
+            )
             self._last_valid_fallback_limit = fallback_limit
-            self._fallback_fix_attempted = False
-            self._async_delete_limit_issue(_ISSUE_ID_INVALID_FALLBACK_LIMIT)
-        elif fallback_limit > user_max:
-            _LOGGER.warning(
-                "Invalid fallback limit detected: %sA (max allowed: %sA). Attempting to restore.",
-                fallback_limit, user_max
+            self._fallback_restore_attempts = 0
+        else:
+            self._fallback_restore_attempts = await self._async_restore_limit(
+                _ISSUE_ID_INVALID_FALLBACK_LIMIT,
+                "fallback limit",
+                fallback_limit,
+                user_max,
+                self._last_valid_fallback_limit,
+                self.device.async_set_fallback_limit,
+                self._fallback_restore_attempts,
             )
-            if not self._fallback_fix_attempted:
-                self._fallback_fix_attempted = True
-                restore_value = (
-                    self._last_valid_fallback_limit
-                    if self._last_valid_fallback_limit is not None
-                    else user_max
-                )
-                try:
-                    await self.device.async_set_fallback_limit(int(restore_value))
-                    _LOGGER.info("Fallback limit restored to %sA.", restore_value)
-                    data["fallback_limit"] = restore_value
-                    self._async_delete_limit_issue(_ISSUE_ID_INVALID_FALLBACK_LIMIT)
-                except Exception as err:
-                    _LOGGER.error("Exception while writing fallback limit: %s", err)
-                    self._async_create_limit_issue(
-                        _ISSUE_ID_INVALID_FALLBACK_LIMIT,
-                        "fallback limit",
-                        fallback_limit,
-                        user_max,
-                    )
 
-        # --- Firmware bug fix: Charging Current Limit ---
-        # Known firmware bug: charging current limit resets to 32A after unexpected reboot.
-        # Restore to last known valid value, or user_settable_max_current as fallback.
+        # Charging current limit resets to 32 A.
+        if user_max <= 0:
+            return
         current_limit = int(data["charging_current_limit_modbus"])
-
-        if user_max > 0 and current_limit <= user_max:
-            self._last_valid_current_limit = current_limit
-            self._current_limit_fix_attempted = False
-            self._async_delete_limit_issue(_ISSUE_ID_INVALID_CURRENT_LIMIT)
-        elif user_max > 0 and current_limit > user_max:
-            _LOGGER.warning(
-                "Invalid charging current limit detected: %sA (max allowed: %sA). Attempting to restore.",
-                current_limit, user_max
+        if current_limit <= user_max:
+            self._async_limit_is_valid(
+                _ISSUE_ID_INVALID_CURRENT_LIMIT,
+                "charging current limit",
+                current_limit,
+                self._current_limit_restore_attempts,
             )
-            if not self._current_limit_fix_attempted:
-                self._current_limit_fix_attempted = True
-                restore_value = (
-                    self._last_valid_current_limit
-                    if self._last_valid_current_limit is not None
-                    else user_max
-                )
-                try:
-                    await self.device.async_set_current_limit(restore_value)
-                    _LOGGER.info("Charging current limit restored to %sA.", restore_value)
-                    data["charging_current_limit_modbus"] = restore_value
-                    self._async_delete_limit_issue(_ISSUE_ID_INVALID_CURRENT_LIMIT)
-                except Exception as err:
-                    _LOGGER.error("Exception while writing charging current limit: %s", err)
-                    self._async_create_limit_issue(
-                        _ISSUE_ID_INVALID_CURRENT_LIMIT,
-                        "charging current limit",
-                        current_limit,
-                        user_max,
-                    )
+            self._last_valid_current_limit = current_limit
+            self._current_limit_restore_attempts = 0
+        else:
+            self._current_limit_restore_attempts = await self._async_restore_limit(
+                _ISSUE_ID_INVALID_CURRENT_LIMIT,
+                "charging current limit",
+                current_limit,
+                user_max,
+                self._last_valid_current_limit,
+                self.device.async_set_current_limit,
+                self._current_limit_restore_attempts,
+            )
+
+    def _async_limit_is_valid(
+        self, issue_id: str, limit_name: str, value: int, attempts: int
+    ) -> None:
+        """Confirm a pending restore and clear the repair issue."""
+        if attempts:
+            _LOGGER.info("The %s is valid again: %sA", limit_name, value)
+        self._async_delete_limit_issue(issue_id)
+
+    async def _async_restore_limit(
+        self,
+        issue_id: str,
+        limit_name: str,
+        current_value: int,
+        user_max: int,
+        last_valid: int | None,
+        write: Callable[[int], Awaitable[None]],
+        attempts: int,
+    ) -> int:
+        """Write a valid limit, or give up after ``MAX_RESTORE_ATTEMPTS``.
+
+        Returns the new attempt count.
+        """
+        if attempts > MAX_RESTORE_ATTEMPTS:
+            return attempts  # Already reported; wait for a valid reading.
+
+        if attempts == MAX_RESTORE_ATTEMPTS:
+            _LOGGER.error(
+                "Could not restore the %s after %s attempts, the charger still "
+                "reports %sA",
+                limit_name,
+                attempts,
+                current_value,
+            )
+            self._async_create_limit_issue(
+                issue_id, limit_name, current_value, user_max
+            )
+            return attempts + 1
+
+        restore_value = user_max if last_valid is None else min(last_valid, user_max)
+        if attempts == 0:
+            _LOGGER.warning(
+                "Invalid %s detected: %sA (max allowed: %sA). Attempting to "
+                "restore %sA",
+                limit_name,
+                current_value,
+                user_max,
+                restore_value,
+            )
+        try:
+            await write(restore_value)
+        except Exception as err:  # noqa: BLE001 - a failed write must not fail the poll
+            _LOGGER.debug("Writing the %s failed: %s", limit_name, err)
+        return attempts + 1
 
     def _sync_last_command_after_poll(self, data: AbbTerraAcData) -> None:
         """Clear last_command when the cable is unplugged or the session ends."""
