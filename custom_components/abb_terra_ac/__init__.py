@@ -449,9 +449,8 @@ class AbbTerraAcDataUpdateCoordinator(DataUpdateCoordinator[AbbTerraAcData]):
 
         restore_value = user_max if last_valid is None else min(last_valid, user_max)
         if attempts == 0:
-            _LOGGER.warning(
-                "Invalid %s detected: %sA (max allowed: %sA). Attempting to "
-                "restore %sA",
+            _LOGGER.info(
+                "Charger reset the %s to %sA (max allowed: %sA), restoring %sA",
                 limit_name,
                 current_value,
                 user_max,
