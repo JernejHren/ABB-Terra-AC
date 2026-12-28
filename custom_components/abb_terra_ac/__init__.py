@@ -12,6 +12,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from modbus_connection import (
     ModbusConnectionError,
@@ -46,9 +47,17 @@ TOLERATED_FAILURE_SECONDS = 90.0
 # Writes used to restore an invalid limit before giving up (one per poll).
 MAX_RESTORE_ATTEMPTS = 3
 
+# Last valid limits, kept across restarts of Home Assistant.
+_STORAGE_VERSION = 1
+
 _ISSUE_ID_INVALID_FALLBACK_LIMIT = "invalid_fallback_limit"
 _ISSUE_ID_INVALID_CURRENT_LIMIT = "invalid_current_limit"
 _ISSUE_ID_SCAN_INTERVAL = "scan_interval_exceeds_timeout"
+
+
+def _limits_store(hass: HomeAssistant, entry_id: str) -> Store[dict[str, int]]:
+    """Return the store holding the last valid limits of one charger."""
+    return Store(hass, _STORAGE_VERSION, f"{DOMAIN}.{entry_id}.limits")
 
 
 @dataclass
@@ -76,6 +85,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     device = AbbTerraAcDevice(unit)
     coordinator = AbbTerraAcDataUpdateCoordinator(hass, device, entry)
 
+    await coordinator.async_load_limits()
     await coordinator.async_config_entry_first_refresh()
     entry.runtime_data = AbbTerraAcRuntimeData(coordinator=coordinator, device=device)
 
@@ -129,6 +139,11 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     return unload_ok
 
 
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Delete the stored limits together with the config entry."""
+    await _limits_store(hass, entry.entry_id).async_remove()
+
+
 async def async_remove_config_entry_device(
     hass: HomeAssistant, config_entry: ConfigEntry, device_entry: dr.DeviceEntry
 ) -> bool:
@@ -161,6 +176,7 @@ class AbbTerraAcDataUpdateCoordinator(DataUpdateCoordinator[AbbTerraAcData]):
         self._fallback_restore_attempts = 0
         self._last_valid_current_limit: int | None = None
         self._current_limit_restore_attempts = 0
+        self._limits_store = _limits_store(hass, entry.entry_id)
 
         super().__init__(
             hass,
@@ -174,6 +190,22 @@ class AbbTerraAcDataUpdateCoordinator(DataUpdateCoordinator[AbbTerraAcData]):
     def serial_number(self) -> str | None:
         """Serial number, cached by the device after the first poll."""
         return self.device.serial_number
+
+    async def async_load_limits(self) -> None:
+        """Load the last valid limits saved before a restart."""
+        stored = await self._limits_store.async_load() or {}
+        self._last_valid_fallback_limit = stored.get("fallback_limit")
+        self._last_valid_current_limit = stored.get("current_limit")
+
+    async def _async_save_limits(self) -> None:
+        """Save the last valid limits."""
+        limits = {
+            "fallback_limit": self._last_valid_fallback_limit,
+            "current_limit": self._last_valid_current_limit,
+        }
+        await self._limits_store.async_save(
+            {key: value for key, value in limits.items() if value is not None}
+        )
 
     def _async_create_limit_issue(
         self,
@@ -319,6 +351,16 @@ class AbbTerraAcDataUpdateCoordinator(DataUpdateCoordinator[AbbTerraAcData]):
         ``data`` is never changed: entities keep showing what the charger
         reports until a later poll confirms that the restore was accepted.
         """
+        previous = (self._last_valid_fallback_limit, self._last_valid_current_limit)
+        await self._async_check_limits(data)
+        if previous != (
+            self._last_valid_fallback_limit,
+            self._last_valid_current_limit,
+        ):
+            await self._async_save_limits()
+
+    async def _async_check_limits(self, data: AbbTerraAcData) -> None:
+        """Remember valid limits and restore invalid ones."""
         user_max = int(data["user_settable_max_current"])
 
         # Fallback limit resets to 0xFF (the documented default).

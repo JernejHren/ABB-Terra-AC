@@ -218,6 +218,39 @@ async def test_restore_is_confirmed_by_the_next_poll(
     assert unit.write_register.await_count == 2
 
 
+async def test_last_valid_limits_survive_a_restart(
+    hass: HomeAssistant, hass_storage: dict
+) -> None:
+    """A reset seen right after a restart restores the stored limits, not the maximum."""
+
+    def regs(current: float, fallback: int) -> list[int]:
+        return make_holding_registers_37(
+            user_max_amps=20,
+            charging_current_modbus_amps=current,
+            fallback_limit=fallback,
+        )
+
+    unit = create_mock_modbus_unit(registers=regs(10, 8))
+    entry = await _async_setup(hass, unit)
+    key = f"{DOMAIN}.{entry.entry_id}.limits"
+    assert hass_storage[key]["data"] == {"fallback_limit": 8, "current_limit": 10}
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+    unit = create_mock_modbus_unit(registers=regs(32, 255))
+    with patch(_INIT_UNIT, return_value=unit):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    unit.write_register.assert_any_await(16649, 8)
+    unit.write_registers.assert_any_await(16640, [0, 10000])
+    # The invalid values are never stored.
+    assert hass_storage[key]["data"] == {"fallback_limit": 8, "current_limit": 10}
+
+    assert await hass.config_entries.async_remove(entry.entry_id)
+    await hass.async_block_till_done()
+    assert key not in hass_storage
+
+
 async def test_migrate_v1_to_current_adds_defaults(hass: HomeAssistant) -> None:
     """Version 1 entries receive default options and unit ID without re-adding."""
     entry = MockConfigEntry(

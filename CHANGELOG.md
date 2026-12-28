@@ -7,10 +7,12 @@ Vse pomembne spremembe te integracije so naštete tukaj. Skladno z [Keep a Chang
 ### Release notes (EN)
 
 - Restoring a limit the charger reset is now confirmed by the next poll. Entities no longer show the restored value before the charger reports it. The write is retried up to 3 times, then a repair issue is created.
+- The last valid current and fallback limits are stored, so a charger reset right after a Home Assistant restart restores your values instead of the maximum.
 
 ### Popravljeno
 
 - Ponastavitev omejitve, ki jo je polnilnica ob restartu povozila, zdaj potrdi naslednje branje. Entitete ne kažejo več nove vrednosti, preden jo sporoči polnilnica. Zapis se ponovi največ 3-krat, nato se ustvari repair issue.
+- Zadnji veljavni omejitvi toka in fallback se shranita, zato po ponovnem zagonu Home Assistanta integracija ob resetu polnilnice obnovi tvoji vrednosti namesto maksimuma.
 
 ## [0.4.0]
 
